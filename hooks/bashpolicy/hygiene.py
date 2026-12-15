@@ -200,7 +200,6 @@ CLOSING_NEG_RE = re.compile(
     rf"\W+(?:\w+\W+){{0,3}}?{CLOSE_KW}\s+#\d+"
 )
 SUMMARY_RE = re.compile(r"</summary>[ \t]*\n(?![ \t]*\n)(?![ \t]*$)")
-CHECKBOX_RE = re.compile(r"(?m)^\s*[-*+] \[ \]")
 LOCAL_PATH_RE = re.compile(
     r"""(?:^|[\s("'\[<])((?:/tmp|/Users|/private|/var/folders|~/\.claude)/[^\s)"'\]>,]*)"""
 )
@@ -223,40 +222,12 @@ HEX_RE = re.compile(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b")
 
 
 PR_TITLE_LIMIT = 70
-PR_SECTIONS = ("origin", "value", "notes")
-
-
-def pr_shape(art):
-    """What makes a PR's title or section layout miss hygiene/primer-pr.md.
-
-    Only the mechanically decidable part; the primer carries the rest.
-    A title-only `gh pr edit` has no body, so only its title is checked.
-    """
-    problems = []
-    title = art.title.strip()
-    if len(title) > PR_TITLE_LIMIT:
-        problems.append(f"PR title is {len(title)} chars (limit {PR_TITLE_LIMIT}).")
-    if not art.body:
-        return problems
-    heads = []
-    for line, is_code in code_stripped_lines(art.body):
-        m = None if is_code else HEADING_RE.match(line.strip())
-        if m:
-            heads.append(m.group(1).strip().rstrip("#").strip(" *_:").lower())
-    extra = [h for h in heads if h not in PR_SECTIONS]
-    if extra:
-        shown = ", ".join(f"`{h}`" for h in extra)
-        problems.append(f"PR body has sections other than Origin, Value and Notes: {shown}.")
-    if "origin" not in heads:
-        problems.append("PR body has no Origin section.")
-    return problems
 
 
 def run_checks(art, cfg, cwd):
     """Return list of findings: dicts {tier, rule, msg}."""
     f = []
     add = lambda tier, name, msg: f.append({"tier": tier, "rule": name, "msg": msg})
-    body_prose = prose(art.body)
     full_prose = prose(art.full)
     kind = art.kind
 
@@ -305,15 +276,10 @@ def run_checks(art, cfg, cwd):
             "Add a blank line after `</summary>` — without it the Markdown inside "
             "`<details>` doesn't render.")
     if kind == "pr" and art.action in ("create", "edit"):
-        problems = pr_shape(art)
-        if problems:
-            add("A", "pr-shape",
-                " ".join(problems) + "\n\n"
-                + (state.read_primer("pr") or "Sections: Origin, Value, Notes only."))
-    if kind == "pr" and CHECKBOX_RE.search(body_prose):
-        add("A", "open-checkbox",
-            "PR body contains an open checklist item (`- [ ]`). Do the verification "
-            "first and report the outcome — don't leave open checkboxes for the reviewer.")
+        title = art.title.strip()
+        if len(title) > PR_TITLE_LIMIT:
+            add("A", "pr-title",
+                f"PR title is {len(title)} chars (limit {PR_TITLE_LIMIT}) — shorten it.")
     if art.source == "inline" and art.body:
         hazards = [ch for ch in ("`", "$", "!") if ch in art.body]
         if len(art.full) > INLINE_BODY_LIMIT or hazards:

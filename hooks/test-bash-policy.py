@@ -752,32 +752,22 @@ def test_comment_blocks_in_process():
           str(_blocks_by_file(unmapped)))
 
 
-# ------------------------------------------------ worktree / branch naming
+# --------------------------------------------------------- worktree naming
 
 
 NAMING_SILENT = [
     # An operand the shell would rewrite is never judged.
     'git worktree add "$WT"',
-    'git switch -c "$B"',
-    'git checkout -b "${BRANCH}"',
     'git worktree add ../wt-$(date +%s)',
-    # Conforming names.
-    "git checkout -b sbaghino/123-do-the-thing",
-    "git switch -c sbaghino/do-the-thing",
-    "git branch sbaghino/9-x",
-    "git worktree add -b sbaghino/1-work ../wt",
-    "git branch -m sbaghino/1-a sbaghino/2-b",
-    # Not a creation at all.
-    "git branch -d sbaghino/1-old",
-    "git branch -a",
-    "git branch --list 'sbaghino/*'",
-    "git branch -v",
-    "git branch --set-upstream-to=origin/main sbaghino/1-a",
-    "git checkout main",
-    "git switch main",
-    "git worktree add ../wt sbaghino/1-work",
+    "git worktree add ../wt",
+    "git worktree add -b feature/foo ../wt",
+    "git worktree add ../wt some-branch",
     "git worktree add --detach ../wt",
     "git worktree list",
+    # Branch names outside `git worktree add` are not policed.
+    "git checkout -b feature/foo",
+    "git switch -c Bad_Name",
+    "git branch nopfx",
 ]
 
 
@@ -789,54 +779,19 @@ def test_naming():
     check("deny-reason[worktree +]",
           "`+`" in r["reason"] and "Gradle" in r["reason"], r["reason"][:160])
 
-    r = run_hook("git worktree add -b sbaghino/1-work ../wt+1", cwd=repo)
+    r = run_hook("git worktree add -b work ../wt+1", cwd=repo)
     check("deny[worktree + with good branch]", r["decision"] == "deny",
           f"got {r['decision']}")
 
-    r = run_hook("git worktree add -b sbaghino/1-work+x ../wt", cwd=repo)
+    r = run_hook("git worktree add -b work+x ../wt", cwd=repo)
     check("deny[worktree branch +]", r["decision"] == "deny",
           f"got {r['decision']}")
 
-    # No commit-ish and no -b: git names the branch after the path's last
-    # segment, which can never carry the required `sbaghino/` prefix.
-    r = run_hook("git worktree add ../wt", cwd=repo)
-    check("deny[worktree implied branch]", r["decision"] == "deny",
-          f"got {r['decision']}")
-    check("deny-reason[worktree implied branch]", "-b" in r["reason"],
-          r["reason"][:200])
-
-    for cmd, bad in [("git checkout -b feature/foo", "feature/foo"),
-                     ("git switch --create=Bad_Name", "Bad_Name"),
-                     ("git switch -c sbaghino/Has-Caps", "sbaghino/Has-Caps"),
-                     ("git branch sbaghino/trailing-", "sbaghino/trailing-"),
-                     ("git branch nopfx", "nopfx"),
-                     ("git branch -m sbaghino/1-a BAD", "BAD"),
-                     ("git checkout -b sbaghino/a--b", "sbaghino/a--b")]:
-        r = run_hook(cmd, cwd=repo)
-        check(f"deny[{cmd}]", r["decision"] == "deny", f"got {r['decision']}")
-        check(f"deny-reason[{cmd}]", f"`{bad}`" in r["reason"],
-              r["reason"][:160])
-
+    # A name without `+` produces no output, not an allow.
     for cmd in NAMING_SILENT:
         r = run_hook(cmd, cwd=repo)
         check(f"naming-silent[{cmd[:40]}]", r["decision"] is None,
               f"got {r['decision']} / {r['reason'][:100]}")
-
-    # Matching a naming prefix must not auto-approve the command.
-    r = run_hook("git checkout -b sbaghino/1-fine", cwd=repo)
-    check("naming[conforming name is not an allow]", r["decision"] is None,
-          f"got {r['decision']}")
-
-    home = tempfile.mkdtemp(prefix="bashpolicy-home-")
-    with open(os.path.join(home, "hygiene-config.json"), "w",
-              encoding="utf-8") as fh:
-        json.dump({"branch_name_pattern": "^wip/[a-z]+$"}, fh)
-    r = run_hook("git checkout -b wip/thing", cwd=repo, home=home)
-    check("naming[config pattern accepts]", r["decision"] is None,
-          f"got {r['decision']} / {r['reason'][:120]}")
-    r = run_hook("git checkout -b sbaghino/1-thing", cwd=repo, home=home)
-    check("naming[config pattern rejects the default shape]",
-          r["decision"] == "deny", f"got {r['decision']}")
 
 
 # ------------------------------------------------------------ session start
@@ -915,74 +870,32 @@ def test_session_primer():
           run_start("PreToolUse", "sother", home) == {}, "")
 
 
-# ------------------------------------------------------------------ pr shape
-
-DV_TEMPLATE = """### Origin <!--- Required if no issue is linked -->
-Closes #123
-
-### Description
-- Did the thing
-
-### Reviewer Instructions
-
-### Checklist
-
-- [x] Issue is linked in the development section of the pull request
-"""
+# ------------------------------------------------------------------ pr title
 
 
-def test_pr_shape():
+def test_pr_title():
     repo = make_repo(gpgsign=True, published=True)
     home = tempfile.mkdtemp(prefix="bashpolicy-pr-")
+    body = os.path.join(repo, "body.md")
+    with open(body, "w", encoding="utf-8") as fh:
+        # A repo's own template layout, open checklist included, is not
+        # this hook's to judge.
+        fh.write("### Description\n\nDid the thing.\n\n### Checklist\n\n"
+                 "- [ ] Reviewer ran it\n")
 
-    def body(name, text):
-        path = os.path.join(repo, name)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        return path
-
-    def pr(label, cmd, want, needle=None, absent=None):
+    def pr(label, cmd, want, needle=None):
         r = run_hook(cmd, cwd=repo, home=home, session=f"pr-{label}")
         check(f"pr[{label}]", r["decision"] == want,
               f"want {want} got {r['decision']} / {r['reason'][:160]}")
         if needle:
             check(f"pr-reason[{label}]", needle in r["reason"], r["reason"][:200])
-        if absent:
-            check(f"pr-reason-absent[{label}]", absent not in r["reason"],
-                  r["reason"][:200])
 
-    good = body("good.md", "## Origin\n\nCloses #123\n")
-    pr("template", f'gh pr create --title "Add it" --body-file {body("t.md", DV_TEMPLATE)}',
-       "deny", "`description`, `reviewer instructions`, `checklist`")
-    pr("template-carries-primer",
-       f'gh pr create --title "Add it" --body-file {body("t2.md", DV_TEMPLATE)}',
-       "deny", "No other sections")
-    pr("origin-only", f'gh pr create --title "Add it" --body-file {good}', "allow")
-    pr("no-origin",
-       f'gh pr create --title "Add it" --body-file {body("v.md", "## Value\n\nFaster builds.\n")}',
-       "deny", "no Origin section")
-    pr("extra-section",
-       f'gh pr create --title "Add it" --body-file '
-       f'{body("x.md", "## Origin\n\nSee https://github.com/gradle/dv/issues/1\n\n## Testing\n\nRan it.\n")}',
-       "deny", "`testing`")
-    pr("any-level",
-       f'gh pr create --title "Add it" --body-file '
-       f'{body("l.md", "### origin\n\nCloses #123\n\n#### Notes:\n\nKeeps the order.\n")}',
-       "allow")
-    pr("fenced-heading",
-       f'gh pr create --title "Add it" --body-file '
-       f'{body("f.md", "## Origin\n\nCloses #123\n\n```\n## Not a heading\n```\n")}',
-       "allow")
-    pr("title-71", f'gh pr create --title "{"A" * 71}" --body-file {good}',
+    pr("template-layout", f'gh pr create --title "Add it" --body-file {body}', "allow")
+    pr("title-71", f'gh pr create --title "{"A" * 71}" --body-file {body}',
        "deny", "71 chars")
-    pr("title-70", f'gh pr create --title "{"A" * 70}" --body-file {good}', "allow")
+    pr("title-70", f'gh pr create --title "{"A" * 70}" --body-file {body}', "allow")
+    pr("edit-title-71", f'gh pr edit 5 --title "{"A" * 71}"', "deny", "71 chars")
     pr("edit-title-only", 'gh pr edit 5 --title "Shorter title"', "allow")
-    pr("edit-body",
-       f'gh pr edit 5 --body-file {body("e.md", "## Summary\n\nChanged.\n")}',
-       "deny", "`summary`")
-    pr("comment-unaffected",
-       f'gh pr comment 5 --body-file {body("c.md", "## Summary\n\nLooks good.\n")}',
-       "allow", absent="sections other than")
 
 
 def test_loop_guard_asks():
@@ -1021,7 +934,7 @@ if __name__ == "__main__":
     test_primer_marker_migration()
     test_ack_and_retry()
     test_session_primer()
-    test_pr_shape()
+    test_pr_title()
     test_loop_guard_asks()
     test_comments()
     test_naming()

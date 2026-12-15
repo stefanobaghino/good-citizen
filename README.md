@@ -1,7 +1,7 @@
 # good-citizen
 
 Claude Code hooks that make Claude a considerate collaborator: clean commits
-and PRs, safe pushes, conforming branches.
+and PRs, safe pushes.
 
 ## Bash policy hook
 
@@ -15,8 +15,8 @@ used, in three domains:
   [Session-start primers](#session-start-primers).
 - **Git history safety** — refuses force pushes and unsigned commits, and denies
   the first attempt to rewrite history that is already published.
-- **Worktree and branch naming** — refuses a `+` in a worktree path and a branch
-  name that misses the convention.
+- **Worktree naming** — refuses a `+` in a worktree path or the branch it
+  creates.
 
 The first two used to be separate hooks (`hooks/hygiene-dispatch.py` here and a
 personal `git-history-guard.py`). They parsed the same command string twice, and the
@@ -115,7 +115,7 @@ push protection, which is how the standalone guard behaved.
 hands every `hygiene/primer-*.md` (about 3k characters) to a context as it
 starts, as `additionalContext`. It runs in every repo and acts like a
 user-level CLAUDE.md for commit, PR, issue and comment style, with one source
-per rule: the same files feed the re-send and the PR-shape denial.
+per rule: the same files feed the re-send.
 
 It fires on `startup`, `resume`, `clear` and `compact`, and writes the primer
 markers the Bash hook reads. A fresh, cleared or compacted context starts
@@ -159,7 +159,7 @@ inspected in the repo it targets rather than wherever the hook process sits.
 
 | Tier | Meaning | Examples |
 |---|---|---|
-| **A** — deterministic, always deny | Mechanically decidable | PR title > 70 chars, PR body without an Origin section or with sections other than Origin / Value / Notes (`gh pr create`, `gh pr edit` with a body; the denial carries `primer-pr.md`); commit subject > 70 chars or trailing period; `Co-Authored-By`/`Signed-off-by`/`Acked-by`/`Reviewed-by` trailers; `-s`/`--signoff`; AI-attribution lines; multi-issue or negated closing keywords; missing blank line after `</summary>`; open `- [ ]` checkboxes in PR bodies; inline `-m`/`--body` with shell-hazard chars or > 200 chars; local-only paths (`/tmp`, `/Users`, …) |
+| **A** — deterministic, always deny | Mechanically decidable | PR title > 70 chars; commit subject > 70 chars or trailing period; `Co-Authored-By`/`Signed-off-by`/`Acked-by`/`Reviewed-by` trailers; `-s`/`--signoff`; AI-attribution lines; multi-issue or negated closing keywords; missing blank line after `</summary>`; inline `-m`/`--body` with shell-hazard chars or > 200 chars; local-only paths (`/tmp`, `/Users`, …) |
 | **B** — high-confidence heuristics | Deny, tuned for near-zero false positives | hard-wrapped paragraphs landing a Markdown token at column 0; PR bodies enumerating branch commits; "Follow-ups" sections with no linked issues; test-plan sections that only restate CI commands |
 | **C** — intent-dependent | Deny once, identical retry passes | bare `@mentions`; bare `#N` with no referencing intent nearby; ambiguous hex tokens that auto-link as commit SHAs |
 
@@ -191,18 +191,17 @@ the rationale and correctness arguments worth writing.
 Machine-written trees (`generated`, `node_modules`, `build`, `vendor`, `dist`,
 `target`, `out`) are skipped, as are suffixes with no comment syntax mapped.
 
-### The rules — worktree and branch naming (ADVISORY)
+### The rules — worktree naming (ADVISORY)
 
 | Command | Decision | Why |
 |---|---|---|
 | `git worktree add` whose path or `-b` name holds `+` | **deny** | `+` interferes with Gradle |
-| `git checkout -b` / `git switch -c` / `git branch <name>` / `git branch -m … <new>` / `git worktree add -b` off-convention | **deny** | branches are `sbaghino/[<issue-number>-]<kebab-case-blurb>` |
-| `git worktree add <path>` with neither a commit-ish nor `-b` | **deny** | git names the branch `$(basename <path>)`, which can never carry the required prefix — pass `-b` |
 
-A conforming name produces **no output**, not an `allow`: a naming rule must not
-auto-approve the command it happens to match. `git branch` in any of its
-listing, deleting or upstream-setting spellings creates nothing and is ignored,
-bundled shorts (`-dr`) included.
+A name without `+` produces **no output**, not an `allow`: a naming rule must
+not auto-approve the command it happens to match.
+
+Branch-name conventions are per repository, so they belong in that
+repository's `CLAUDE.local.md` rather than in a hook that runs everywhere.
 
 **Known limitation — the check stops at the first `$`.** `git worktree add
 "$WT"` reaches the hook as the four characters `$WT`, and there is no way to
@@ -226,7 +225,7 @@ hooks/bashpolicy/policy.py     # rule registry, criticality tiers, decision fold
 hooks/bashpolicy/githist.py    # git history safety rules (CRITICAL)
 hooks/bashpolicy/hygiene.py    # commit/PR/issue hygiene rules (ADVISORY)
 hooks/bashpolicy/comments.py   # comment guidance on commits (ADVISORY, never blocks)
-hooks/bashpolicy/naming.py     # worktree and branch naming (ADVISORY)
+hooks/bashpolicy/naming.py     # worktree naming (ADVISORY)
 hooks/bashpolicy/state.py      # markers, config, per-context primers
 hooks/test-bash-policy.py      # unit suite — no live session, no cost
 hooks/verify-bash-policy.sh    # post-upgrade re-verification harness (live session)
@@ -295,9 +294,9 @@ Absent file = defaults (deny all trailers).
 `"primer_token_step": 200000` in the same file sets how much the context has to
 grow before a primer is re-injected.
 
-`"branch_name_pattern": "^sbaghino/(?:\\d+-)?[a-z0-9]+(?:-[a-z0-9]+)*$"` replaces
-the branch-name convention with your own Python regex. An unparseable pattern
-falls back to the default rather than disabling the rule.
+The AI-attribution check catches attribution the model writes itself. Claude
+Code's own commit trailer and PR line are better switched off at the source,
+with `"attribution": {"commit": "", "pr": ""}` in `settings.json`.
 
 ### Tests
 
@@ -305,7 +304,7 @@ falls back to the default rather than disabling the rule.
 python3 hooks/test-bash-policy.py
 ```
 
-199 assertions, no live session and no cost: it feeds the hook `PreToolUse`
+159 assertions, no live session and no cost: it feeds the hook `PreToolUse`
 payloads on stdin and asserts on the JSON it prints, with state and primers
 redirected away from `~/.claude` and throwaway git repos as fixtures. Covers
 every decision either predecessor hook made, plus what the merge introduces —
