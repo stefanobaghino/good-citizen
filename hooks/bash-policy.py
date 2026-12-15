@@ -57,7 +57,7 @@ class Context:
     """Per-invocation facts the rules need."""
 
     __slots__ = ("session_id", "agent_id", "cwd", "transcript_path", "config",
-                 "_deadline")
+                 "command", "_deadline")
 
     def __init__(self, payload, config):
         self.session_id = re.sub(
@@ -71,6 +71,7 @@ class Context:
         self.cwd = payload.get("cwd") or os.getcwd()
         self.transcript_path = payload.get("transcript_path")
         self.config = config
+        self.command = (payload.get("tool_input") or {}).get("command") or ""
         self._deadline = time.monotonic() + GIT_BUDGET_S
 
     def remaining_budget(self):

@@ -142,14 +142,18 @@ def test_force_push():
     check("deny-reason[+refspec]", "'+refspec'" in r["reason"],
           r["reason"][:120])
 
-    r = run_hook("git push --force-with-lease", cwd=repo)
-    check("ask[lease]", r["decision"] == "ask", f"got {r['decision']}")
-    check("ask-hint[lease]", "--force-if-includes" in r["reason"],
+    r = run_hook("git push --force-with-lease", cwd=repo, session="lease")
+    check("deny[lease]", r["decision"] == "deny", f"got {r['decision']}")
+    check("deny-hint[lease]", "--force-if-includes" in r["reason"],
           r["reason"][:160])
+    r = run_hook("git push --force-with-lease", cwd=repo, session="lease")
+    check("silent[lease retry]", r["decision"] is None,
+          f"got {r['decision']} / {r['reason'][:120]}")
 
-    r = run_hook("git push --force-with-lease --force-if-includes", cwd=repo)
-    check("ask[lease+includes]", r["decision"] == "ask", f"got {r['decision']}")
-    check("ask-nohint[lease+includes]",
+    r = run_hook("git push --force-with-lease --force-if-includes", cwd=repo,
+                 session="lease")
+    check("deny[lease+includes]", r["decision"] == "deny", f"got {r['decision']}")
+    check("deny-nohint[lease+includes]",
           "Add --force-if-includes" not in r["reason"], r["reason"][:160])
 
     # The tokenizer is permissive about an unbalanced quote, so the
@@ -216,13 +220,40 @@ def test_commit_signing():
 
 def test_published_rewrite():
     pub = make_repo(gpgsign=True, published=True)
-    r = run_hook('git commit --amend -m "Add a fixture"', cwd=pub)
-    check("ask[amend published]", r["decision"] == "ask", f"got {r['decision']}")
-    check("ask-reason[amend published]", "already on a remote" in r["reason"],
+    amend = 'git commit --amend -m "Add a fixture"'
+    r = run_hook(amend, cwd=pub, session="rewrite")
+    check("deny[amend published]", r["decision"] == "deny", f"got {r['decision']}")
+    check("deny-reason[amend published]", "already on a remote" in r["reason"],
           r["reason"][:140])
+    r = run_hook(amend, cwd=pub, session="rewrite")
+    check("pass[amend published retry]", r["decision"] == "allow",
+          f"got {r['decision']} / {r['reason'][:120]}")
 
-    r = run_hook("git rebase -i origin/main", cwd=pub)
-    check("ask[rebase published]", r["decision"] == "ask", f"got {r['decision']}")
+    rebase = "git rebase -i origin/main"
+    r = run_hook(rebase, cwd=pub, session="rewrite")
+    check("deny[rebase published]", r["decision"] == "deny", f"got {r['decision']}")
+    r = run_hook(rebase, cwd=pub, session="rewrite")
+    check("silent[rebase published retry]", r["decision"] is None,
+          f"got {r['decision']} / {r['reason'][:120]}")
+
+    # Each subagent sees the reason itself.
+    r = run_hook(rebase, cwd=pub, session="rewrite", agent="agent-r1")
+    check("deny[rebase retry from another agent]", r["decision"] == "deny",
+          f"got {r['decision']}")
+
+    # New commits since the acknowledgement: denied again.
+    git(pub, "commit", "--allow-empty", "--no-gpg-sign", "-q", "-m", "Move HEAD")
+    git(pub, "update-ref", "refs/remotes/origin/main", "HEAD")
+    r = run_hook(rebase, cwd=pub, session="rewrite")
+    check("deny[rebase after HEAD moved]", r["decision"] == "deny",
+          f"got {r['decision']}")
+
+    # No writable state: ask rather than a deny that would never clear.
+    blocked = os.path.join(tempfile.mkdtemp(prefix="bashpolicy-home-"), "file")
+    open(blocked, "w").close()
+    r = run_hook(rebase, cwd=pub, session="rewrite-nostate", home=blocked)
+    check("ask[rebase without state]", r["decision"] == "ask",
+          f"got {r['decision']} / {r['reason'][:120]}")
 
     unpub = make_repo(gpgsign=True, published=False)
     r = run_hook('git commit --amend -m "Add a fixture"', cwd=unpub)
@@ -324,13 +355,15 @@ def test_fold():
           "--no-gpg-sign" in r["reason"] and "trailing period" in r["reason"],
           r["reason"][:300])
 
-    # deny outranks ask: amend on published HEAD (ask) plus a hygiene
-    # violation (deny).
+    # A published amend and a hygiene violation are reported together.
     pub = make_repo(gpgsign=True, published=True)
     r = run_hook('git commit --amend -m "Add the thing."', cwd=pub,
                  session="fold3")
-    check("fold[deny outranks ask]", r["decision"] == "deny",
+    check("fold[rewrite + hygiene -> deny]", r["decision"] == "deny",
           f"got {r['decision']} / {r['reason'][:160]}")
+    check("fold[rewrite + hygiene reported]",
+          "already on a remote" in r["reason"] and "trailing period" in r["reason"],
+          r["reason"][:300])
 
 
 # ------------------------------------------------- tiers and rule isolation

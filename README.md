@@ -13,8 +13,8 @@ used, in three domains:
   with the exact fix, at the moment of action. Judgment-only guidance arrives
   as primers when a session or subagent starts — see
   [Session-start primers](#session-start-primers).
-- **Git history safety** — refuses force pushes and unsigned commits, and asks
-  before rewriting history that is already published.
+- **Git history safety** — refuses force pushes and unsigned commits, and denies
+  the first attempt to rewrite history that is already published.
 - **Worktree and branch naming** — refuses a `+` in a worktree path and a branch
   name that misses the convention.
 
@@ -129,11 +129,22 @@ drafted, so it never shaped the first one.
 | Command | Decision | Why |
 |---|---|---|
 | `git push --force` / `-f` / `+refspec` | **deny** | can discard commits pushed by others |
-| `git push --force-with-lease` | **ask** | still rewrites published history; hints `--force-if-includes` when missing |
+| `git push --force-with-lease` | **deny once** | still rewrites published history; hints `--force-if-includes` when missing |
 | `git push` with an unsigned outgoing commit | **deny** | would break CI |
 | `git commit --no-gpg-sign` | **deny** | unsigned by request |
 | `git commit` with signing not configured / disabled | **deny** | would be unsigned |
-| `git commit --amend` / `git rebase` when HEAD is on a remote | **ask** | rewrites published history; the default is a follow-up commit |
+| `git commit --amend` / `git rebase` when HEAD is on a remote | **deny once** | rewrites published history; the default is a follow-up commit |
+
+**Deny once** means the first attempt is denied with the reason and an
+identical retry passes. `ask` would be the natural answer, but headless runs
+turn it into a denial, leaving an agent that has to rebase its own pushed
+branch no way forward. The acknowledgement is keyed on the session, the
+subagent, the command text and HEAD, so each subagent sees the reason and a
+rewrite after new commits is denied again. If the marker cannot be written the
+answer falls back to `ask`, so a broken state directory never blocks the
+command for good. The trade-off: in an interactive session the agent's retry
+replaces the user's approval. `primer-shared.md` carries the matching
+guidance — rewrite only when asked or when the task needs it, and say why.
 
 Signature checking is one `git log --format='%H %G?'` call over at most 100
 outgoing commits, replacing the old `rev-list` plus one `cat-file` per commit —
@@ -294,7 +305,7 @@ falls back to the default rather than disabling the rule.
 python3 hooks/test-bash-policy.py
 ```
 
-192 assertions, no live session and no cost: it feeds the hook `PreToolUse`
+199 assertions, no live session and no cost: it feeds the hook `PreToolUse`
 payloads on stdin and asserts on the JSON it prints, with state and primers
 redirected away from `~/.claude` and throwaway git repos as fixtures. Covers
 every decision either predecessor hook made, plus what the merge introduces —
