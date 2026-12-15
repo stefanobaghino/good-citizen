@@ -1,7 +1,7 @@
 {
   "name": "good-citizen",
   "displayName": "Good Citizen",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Claude Code hooks that make Claude a considerate collaborator: clean commits and PRs, safe pushes.",
   "author": {
     "name": "Stefano Baghino",
