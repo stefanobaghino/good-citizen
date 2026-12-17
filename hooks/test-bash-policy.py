@@ -797,7 +797,7 @@ def test_naming():
 # ------------------------------------------------------------ session start
 
 SESSION_HOOK = os.path.join(HOOKS, "session-primer.py")
-PRIMER_NEEDLES = ("Commits:", "Issues:", "No other sections", "Hygiene (GitHub",
+PRIMER_NEEDLES = ("Commits:", "Issues:", "at most 70 characters", "Hygiene (GitHub",
                   GUIDE_MARKER)
 
 
@@ -856,7 +856,7 @@ def test_session_primer():
     # A subagent's start covers that subagent only.
     out = run_start("SubagentStart", "ssub", home, agent="agent-x1")
     check("start[subagent gets primers]",
-          "No other sections" in (out.get("additionalContext") or ""), str(out)[:120])
+          "at most 70 characters" in (out.get("additionalContext") or ""), str(out)[:120])
     tr = transcript(50_000)
     sub = run_hook(cmd, cwd=repo, home=home, session="ssub", transcript=tr,
                    agent="agent-x1")
