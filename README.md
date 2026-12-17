@@ -4,338 +4,216 @@ Opinionated rules that make Claude a considerate collaborator: its commits, PRs
 and issues are checked before they reach GitHub, and shared history stays
 intact.
 
-## Bash policy hook
+Rules in `CLAUDE.md` are advice: they get skipped, or compacted away in long
+sessions. This plugin checks the drafted artifact instead. Before a
+`git commit`, `git push`, `gh pr …` or `gh issue …` runs, it reads the command,
+the message and the repository, and refuses with the exact fix when a rule is
+broken. The rules themselves reach Claude as primers in the system prompt, so
+the first draft is usually right.
 
-A single `PreToolUse` hook on `Bash` that polices how specific CLI tools are
-used, in three domains:
+It is a Claude Code mod: a TypeScript hooks module (`hooks/register.ts`), with
+no runtime dependencies.
 
-- **Artifact hygiene** — validates the `git commit`, `gh pr create`, or
-  `gh issue create|comment|edit` Claude is about to run and denies violations
-  with the exact fix, at the moment of action. Judgment-only guidance arrives
-  as primers when a session or subagent starts — see
-  [Session-start primers](#session-start-primers).
-- **Git history safety** — refuses force pushes and unsigned commits, and denies
-  the first attempt to rewrite history that is already published.
-- **Worktree naming** — refuses a `+` in a worktree path or the branch it
-  creates.
+## Installation
 
-The first two used to be separate hooks (`hooks/hygiene-dispatch.py` here and a
-personal `git-history-guard.py`). They parsed the same command string twice, and the
-safety-critical one carried the weaker parser: `shlex.split`, which cannot see
-into heredocs and *allowed* any command it failed to parse. One hook, one parse,
-one rule registry — see [Why one hook](#why-one-hook).
+```
+/plugin marketplace add stefanobaghino/claude-plugins
+/plugin install good-citizen@stefanobaghino
+```
 
-### Why it replaced the old prose-injection hooks
+or, against a working copy:
 
-The previous setup registered five `PreToolUse` hooks, each gated with an
-`if: "Bash(git commit*)"`-style filter and each injecting a prose rule file via
-`additionalContext`. It had three compounding problems:
+```sh
+claude --plugin-dir /path/to/good-citizen
+```
 
-1. **Upstream `if`-filter false positives**
-   ([anthropics/claude-code#75245](https://github.com/anthropics/claude-code/issues/75245)) —
-   differently-patterned `if` gates fire together on commands that match none of
-   them. On recent CLIs, command substitution `$(…)`, `${var}` expansion, and even
-   a bare `for` loop trip every gate at once, injecting the full rule battery with a
-   0% true-positive rate.
-2. **Permission bypass as a side effect** — the hooks answered `allow` +
-   `additionalContext`, so a false positive silently auto-approved an unrelated
-   Bash command.
-3. **Injected prose is still just advice** — it gets skipped or compacted away in
-   long sessions, the same failure mode as CLAUDE.md guidance.
+Tested on Claude Code 2.1.349.
 
-The fix for all three: stop asking the model to remember rules, and check the
-artifact instead.
+If you ran an earlier version or loose hooks wired into `~/.claude/settings.json`
+(`hygiene-dispatch.py`, `git-history-guard.py`, `bash-policy.py`,
+`session-primer.py`), remove those entries in the same change: both would check
+every command and report every finding twice.
 
-### Why one hook
+To verify, ask Claude to commit with a message ending in a period: the commit
+should be refused with the fix.
 
-Claude Code runs **all matching hooks in parallel** and folds their answers with
-a fixed precedence — `deny` > `defer` > `ask` > `allow`, order-independent — so
-two hooks were never a safety mechanism, just two copies of the same parser.
-Merging them buys three things:
+## What it does
 
-- **The safety rules inherit the better parser.** `git push --force 'unbalanced`
-  used to make `shlex.split` raise, and the old guard returned — allowing an
-  unchecked force push. It is now denied.
-- **Normalized command matching.** Rules match on a command *path* with git's
-  global options skipped, so `git -C /elsewhere commit` is policed too. The old
-  hygiene matcher compared raw leading words and missed that form.
-- **One denial reports everything.** Both hooks could fire on `git commit`, but
-  only one reason ever reached the transcript. A single denial now lists the
-  signing problem and the message problem together.
+### Primers
 
-Criticality is explicit, which the split hooks could not express:
+Every `hygiene/primer-*.md` (about 3k characters on commit, PR, issue and
+comment style) is added as the last section of the system prompt, so it holds
+through compaction and never falls behind in the context. Subagents get the
+same text when they start. `--bare` sessions get nothing.
+
+### Claude Code's own attribution
+
+The plugin blanks the `Co-Authored-By` trailer and PR line Claude Code would
+add, so there is no `"attribution"` setting to remember. Attribution the model
+writes itself is caught by the hygiene rules below.
+
+### The Bash policy
+
+One hook on `Bash` does its own quote- and heredoc-aware parsing, then matches
+watched commands only at the start of a top-level command segment: the same
+text inside a string, a heredoc or `$(…)` never matches. Rules match on a
+command path with git's global options skipped, so `git -C /elsewhere commit`
+is checked too. Anything unwatched gets no answer at all: normal permission
+flow, never a blanket `allow`.
+
+Each finding comes with its fix, and one denial lists every rule that fired.
+Decisions fold `deny` > `ask` > `allow`, and a deny or ask from your own
+settings hooks always stands.
 
 | Tier | Rules | On a rule's own error |
 |---|---|---|
-| `CRITICAL` | git history safety, commit signing | **deny** (fail closed) |
-| `ADVISORY` | artifact hygiene | skipped (fail open) |
+| critical | git history safety, commit signing | **deny** (fail closed) |
+| advisory | artifact hygiene, comments, worktree naming | skipped (fail open) |
 
-Each rule runs in its own `try`, so a bug in a hygiene rule cannot take down the
-force-push rule — and a crash in the safety rules no longer silently removes
-push protection, which is how the standalone guard behaved.
+If the command cannot be parsed at all, it is denied only when it looks like a
+`git push`, `commit` or `rebase`.
 
-### How it works
-
-`hooks/bash-policy.py` does its own quote/heredoc-aware command matching
-(sidestepping the upstream `if`-filter bug entirely), then:
-
-- **Matches** the watched commands only at the start of a top-level command
-  segment. The same text inside a string or `$(…)` never matches. Everything else
-  gets **no output at all** — zero context cost, normal permission flow (never a
-  blanket `allow`).
-- **Extracts** the drafted message/body from `-m`/`--body`/`--title`,
-  `--file`/`--body-file` (including `-F -` heredocs and the
-  `--message "$(cat <<'EOF' … EOF)"` pattern), then runs the rule tiers below.
-  Violations → one `deny` listing every finding and its concrete fix.
-- **Ack-and-retry (Tier C)** — intent-dependent findings (a bare `@name` or `#123`
-  that would ping/auto-link) deny once; re-running the *identical* command passes.
-- **Loop guard** — after 2 denies for the same command family with no shrinking of
-  the violation set, the third attempt returns `ask`: the user sees the findings
-  and decides. The reason says that a declined command did not run, because a
-  subagent has been seen reporting a blocked command as done. With no one to
-  ask (`claude -p`, including `--dangerously-skip-permissions`, and subagents
-  there) the harness turns `ask` into a denial and the count starts over.
-- **Fail open** — an error outside the rule tiers (bad stdin, import failure)
-  exits 0 silently, and an ADVISORY rule's own error is skipped. Only documented
-  rule violations and CRITICAL rule failures may deny.
-- **Primer re-send** — the primers first arrive at context start (below). What
-  makes a primer stop working is falling behind in the context window, so each
-  marker records the context size at injection, and a watched command re-sends
-  its categories after 200k more tokens (`primer_token_step` to override), or
-  whenever the count drops, which is what a compaction looks like. The main
-  thread and each subagent get their own markers, keyed on the payload's
-  `agent_id`; sharing one meant the first to run a watched command consumed the
-  primer for all of them. A context with no marker at all — the session hook
-  not registered, or a session that predates it — gets the primer on its first
-  watched command. When the count cannot be read the primer is not re-armed and
-  a one-off notice says so.
-
-### Session-start primers
-
-`hooks/session-primer.py`, registered for `SessionStart` and `SubagentStart`,
-hands every `hygiene/primer-*.md` (about 3k characters) to a context as it
-starts, as `additionalContext`. It runs in every repo and acts like a
-user-level CLAUDE.md for commit, PR, issue and comment style, with one source
-per rule: the same files feed the re-send.
-
-It fires on `startup`, `resume`, `clear` and `compact`, and writes the primer
-markers the Bash hook reads. A fresh, cleared or compacted context starts
-measuring growth from 0; a resumed one from the transcript's size, since the
-whole conversation is back ahead of the primer. Before it, a primer was
-attached to the first *passing* watched command — after the artifact had been
-drafted, so it never shaped the first one.
-
-### The rules — git history safety (CRITICAL)
+#### Git history safety (critical)
 
 | Command | Decision | Why |
 |---|---|---|
-| `git push --force` / `-f` / `+refspec` | **deny** | can discard commits pushed by others |
+| `git push --force` / `-f` / `+refspec` / `--mirror` | **deny** | can discard commits pushed by others |
 | `git push --force-with-lease` | **deny once** | still rewrites published history; hints `--force-if-includes` when missing |
 | `git push` with an unsigned outgoing commit | **deny** | would break CI |
+| `git <alias>` where a configured alias expands to a push, commit or rebase | **deny** | the rules cannot see what it runs |
 | `git commit --no-gpg-sign` | **deny** | unsigned by request |
-| `git commit` with signing not configured / disabled | **deny** | would be unsigned |
+| `git commit` with signing not configured or disabled | **deny** | would be unsigned |
 | `git commit --amend` / `git rebase` when HEAD is on a remote | **deny once** | rewrites published history; the default is a follow-up commit |
 
-**Deny once** means the first attempt is denied with the reason and an
+The rules also find the command in a group or subshell, after `if`/`while`,
+across line continuations, called by its path (`/usr/bin/git`), behind `env`,
+`nice`, `timeout`, `nohup`, `time` or `command`, and inside a `$(…)`
+substitution. A command they cannot parse is refused when it mentions a git
+push, commit or rebase. The hook's own git calls take only the command's
+location options (`-C`, `--git-dir`, `--work-tree`), never its config.
+
+The hook is a guardrail against honest mistakes, not a sandbox: a command
+written to hide what it runs (`bash -c`, `eval`, a script piped to a shell, an
+alias set inline or written to git config) is not followed.
+
+**Deny once** means the first attempt is refused with the reason and an
 identical retry passes. `ask` would be the natural answer, but headless runs
-turn it into a denial, leaving an agent that has to rebase its own pushed
-branch no way forward. The acknowledgement is keyed on the session, the
+turn it into a denial, leaving an agent that must rebase its own pushed branch
+no way forward. The acknowledgement is kept in the session and keyed on the
 subagent, the command text and HEAD, so each subagent sees the reason and a
-rewrite after new commits is denied again. If the marker cannot be written the
-answer falls back to `ask`, so a broken state directory never blocks the
-command for good. The trade-off: in an interactive session the agent's retry
-replaces the user's approval. `primer-shared.md` carries the matching
-guidance — rewrite only when asked or when the task needs it, and say why.
+rewrite after new commits is refused again. If it cannot be stored the answer
+falls back to `ask`. The trade-off: in an interactive session the agent's retry
+replaces your approval. `primer-shared.md` carries the matching guidance:
+rewrite only when asked or when the task needs it, and say why.
 
-Signature checking is one `git log --format='%H %G?'` call over at most 100
-outgoing commits, replacing the old `rev-list` plus one `cat-file` per commit —
-up to 101 subprocesses, which is what made that hook need a wall-clock timeout
-in the first place. Only `%G?` == `N` counts as unsigned: a signature that
-exists but cannot be verified locally (no public key, `%G?` == `E`) is signed,
-and treating it otherwise would block every push on a machine without the
-signer's key. git runs with the payload's `cwd`, so `git -C <other repo>` is
-inspected in the repo it targets rather than wherever the hook process sits.
+Signature checking is one `git log --pretty=raw` over at most 100 outgoing
+commits of what each push sends: its refspecs' sources, every branch for
+`--all`, else HEAD (also for a refspec computed at run time). A commit counts as
+unsigned only when it has no signature at all; nothing is verified, so a
+signature without a local key still counts and no gpg or ssh call slows the
+hook. git runs in the calling agent's working directory (a subagent's own
+worktree included, and wherever an earlier `cd` left it), follows the command's
+own `cd` to literal or `~` paths as far as it lasts (a subshell's move ends
+with it; a move counts only when `&&` or `|| exit` makes what follows depend on
+it), and honours its `-C`. A command that moves in a way the hook can't follow
+(a computed path, `cd -`, `cd x; git push`, `pushd`/`popd`) is refused if a rule
+needs its repository. All git inspection for
+one command shares a 20-second budget.
 
-### The rules — artifact hygiene (ADVISORY)
+#### Artifact hygiene (advisory)
 
 | Tier | Meaning | Examples |
 |---|---|---|
-| **A** — deterministic, always deny | Mechanically decidable | PR title > 70 chars; commit subject > 70 chars or trailing period; `Co-Authored-By`/`Signed-off-by`/`Acked-by`/`Reviewed-by` trailers; `-s`/`--signoff`; AI-attribution lines; multi-issue or negated closing keywords; missing blank line after `</summary>`; inline `-m`/`--body` with shell-hazard chars or > 200 chars; local-only paths (`/tmp`, `/Users`, …) |
-| **B** — high-confidence heuristics | Deny, tuned for near-zero false positives | hard-wrapped paragraphs landing a Markdown token at column 0; PR bodies enumerating branch commits; "Follow-ups" sections with no linked issues; test-plan sections that only restate CI commands |
-| **C** — intent-dependent | Deny once, identical retry passes | bare `@mentions`; bare `#N` with no referencing intent nearby; ambiguous hex tokens that auto-link as commit SHAs |
+| **A**: always deny | Mechanically decidable | PR title > 70 chars; commit subject > 70 chars or trailing period; `Co-Authored-By`/`Signed-off-by`/`Acked-by`/`Reviewed-by` trailers; `-s`/`--signoff`; AI-attribution lines; multi-issue or negated closing keywords; missing blank line after `</summary>`; inline `-m`/`--body` with shell-hazard chars or > 200 chars; local-only paths (`/tmp`, `/Users`, …) |
+| **B**: high-confidence heuristics | Deny, tuned for near-zero false positives | hard-wrapped paragraphs landing a Markdown token at column 0; PR bodies enumerating branch commits; "Follow-ups" sections with no linked issues; test-plan sections that only restate CI commands |
+| **C**: intent-dependent | Deny once, identical retry passes | bare `@mentions`; bare `#N` with no referencing intent nearby; ambiguous hex tokens that auto-link as commit SHAs |
 
-Code blocks and inline code spans are excluded from prose checks throughout.
+Code blocks and inline code spans are excluded from prose checks. The message is
+read from `-m`/`--body`/`--title`, from `--file`/`--body-file` (relative to the
+working directory, `~` expanded), from `-F -` heredocs and from the `--message
+"$(cat <<'EOF' … EOF)"` pattern. A clean commit or PR is allowed without a
+permission prompt only when the command does nothing else: another segment, a
+substitution, a heredoc the shell expands, a redirection, a `git -c` option, a
+repository named with `-C`, `--git-dir` or `--work-tree`, a command run by path
+(`./git`), an assignment or wrapper ahead of the command, or a body file outside
+the temporary directories (where drafts are written: `/tmp`, `/private/tmp`,
+`/var/folders`) leaves the decision to your permission settings.
 
-**Known limitation.** A watched command wrapped in command substitution — e.g.
-`URL=$(gh issue create …)` to capture the created URL — is *not* validated: the
-matcher deliberately never looks inside `$(…)`, because doing so is exactly what
-made the old `if`-filter misfire on unrelated `$(…)` commands. This is an accepted
-false negative (the design never denies a command it isn't sure about). Run the
-watched command at the top level if you want it checked.
+**Loop guard.** After two denials for the same command family whose findings
+don't shrink, the third attempt answers `ask`: you see the findings and decide.
+The reason says a declined command did not run, because a subagent has been
+seen reporting a blocked command as done. With no one to ask (`claude -p`,
+subagents there) the harness turns `ask` into a denial and the count starts
+over.
 
-### The rules — comment guidance (ADVISORY, never blocks)
+**Known limitation.** A watched command inside command substitution, such as
+`URL=$(gh issue create …)`, is not checked. Run it at the top level to have it
+checked.
+
+#### Comments (advisory, never blocks)
 
 On `git commit`, the staged diff (`git diff --cached -U0`, or `git diff HEAD`
-under `-a`) is scanned for runs of added comment lines. If it has any, the hook
-attaches the guide in `hygiene/primer-comments.md` — the recovery, staleness and
-subject tests, what to write, what to delete, register, and a boy-scout licence
-for comments the diff already touches. Later commits in the same session get a
-one-line reminder naming the files and pointing back at the guide.
+under `-a`) is scanned for runs of added comment lines. If there are any, a
+one-line reminder naming the files reaches Claude with the command's result,
+pointing at the comment guide in its primers. It never judges a comment and
+never blocks. Machine-written trees (`generated`, `node_modules`, `build`,
+`vendor`, `dist`, `target`, `out`) and files with no known comment syntax are
+skipped.
 
-This rule only ever returns `allow` with context. It reports that comments are
-present and hands over the standard; it never judges a particular comment and
-never blocks a commit. Proxies for a *bad* comment — block length, history
-phrasing, causal connectives, em-dash density — were built and dropped: they
-miss inaccuracy and odd register entirely, and the shapes they do catch include
-the rationale and correctness arguments worth writing.
-
-Machine-written trees (`generated`, `node_modules`, `build`, `vendor`, `dist`,
-`target`, `out`) are skipped, as are suffixes with no comment syntax mapped.
-
-### The rules — worktree naming (ADVISORY)
+#### Worktree naming (advisory)
 
 | Command | Decision | Why |
 |---|---|---|
 | `git worktree add` whose path or `-b` name holds `+` | **deny** | `+` interferes with Gradle |
 
-A name without `+` produces **no output**, not an `allow`: a naming rule must
-not auto-approve the command it happens to match.
+An operand holding `$` or a backtick is passed unjudged: what it expands to is
+unknown until the shell runs it. Branch-name conventions are per repository, so
+they belong in that repository's `CLAUDE.local.md`.
 
-Branch-name conventions are per repository, so they belong in that
-repository's `CLAUDE.local.md` rather than in a hook that runs everywhere.
+## Configuration
 
-**Known limitation — the check stops at the first `$`.** `git worktree add
-"$WT"` reaches the hook as the four characters `$WT`, and there is no way to
-resolve that without running the command substitutions the string may hold.
-Verified: `bash -n` and `zsh -n` expand nothing, a `DEBUG` trap reports
-`$BASH_COMMAND` still unexpanded, and `set -x` prints the expanded words only
-*after* executing the substitution. Any operand containing `$` or a backtick is
-therefore passed without judgement — the same accepted false negative as a
-watched command wrapped in `$(…)`, and the same rule the signing check follows
-for an unresolvable `git -C "$R"`.
+For repos whose contribution guide requires `Signed-off-by` (DCO projects), set
+the plugin's **Sign-off directories** option (`signoff_cwd_substrings`) to
+path fragments such as `/src/linux`. Under a working directory
+containing one, the sign-off trailer and `-s` are allowed.
 
-### Layout
+## Development
 
 ```
-.claude-plugin/plugin.json     # plugin manifest
-hooks/hooks.json               # hook registrations (${CLAUDE_PLUGIN_ROOT})
-hooks/bash-policy.py           # the hook entry point (single registration)
-hooks/session-primer.py        # SessionStart / SubagentStart: primers at context start
-hooks/bashpolicy/shell.py      # command splitting/tokenizing, shared by all rules
-hooks/bashpolicy/policy.py     # rule registry, criticality tiers, decision fold
-hooks/bashpolicy/githist.py    # git history safety rules (CRITICAL)
-hooks/bashpolicy/hygiene.py    # commit/PR/issue hygiene rules (ADVISORY)
-hooks/bashpolicy/comments.py   # comment guidance on commits (ADVISORY, never blocks)
-hooks/bashpolicy/naming.py     # worktree naming (ADVISORY)
-hooks/bashpolicy/state.py      # markers, config, per-context primers
-hooks/test-bash-policy.py      # unit suite — no live session, no cost
-hooks/verify-bash-policy.sh    # post-upgrade re-verification harness (live session)
-hygiene/primer-shared.md       # judgment primer, always included
-hygiene/primer-commit.md       # + when a commit is in the command
-hygiene/primer-pr.md           # + for gh pr create
-hygiene/primer-issue.md        # + for gh issue create|comment|edit
-hygiene/primer-comments.md     # + when the staged diff adds comments
+.claude-plugin/plugin.json   manifest, options
+hooks/hooks.json             names the module
+hooks/register.ts            the hooks: Bash policy, primers, attribution
+hooks/shell.ts               command splitting and tokenizing
+hooks/policy.ts              rule tiers, decision fold, rendering
+hooks/bash.ts                the rule list and the unparseable-command fallback
+hooks/githist.ts             git history safety (critical)
+hooks/hygiene.ts             commit, PR and issue hygiene (advisory)
+hooks/comments.ts            comment reminder (advisory, never blocks)
+hooks/naming.ts              worktree naming (advisory)
+hygiene/primer-*.md          the primers
+types/index.d.ts             the session state's contract
+tests/                       unit tests and the live check
 ```
 
-Adding coverage for another CLI tool means one entry in the registry: a
-`@rule(name, tier, prefixes)` function that receives the already-parsed matching
-invocations and returns findings.
-
-The hook resolves the primers relative to itself, so the repo stays
-self-contained. Machine-local state (primer/ack/loop-guard markers) lives in
-`~/.claude/hooks/.state/` and self-cleans after 7 days — `$BASH_POLICY_HOME`
-overrides that root, which is how the test suite stays out of real state.
-Python 3 stdlib only; no dependencies, no `jq`.
-
-### Installation
-
-This repo is a Claude Code plugin: hooks are declared in
-`hooks/hooks.json` and referenced via `${CLAUDE_PLUGIN_ROOT}`, so no
-path-substitution or manual `settings.json` editing is needed.
-
-1. **Add the marketplace, then install this plugin from it:**
-   ```
-   /plugin marketplace add stefanobaghino/claude-plugins
-   /plugin install good-citizen@claude-plugins
-   ```
-   or, for local development against a working copy:
-   ```sh
-   claude --plugin-dir /path/to/good-citizen
-   ```
-
-2. **Enable it** if it isn't enabled by default:
-   ```
-   /plugin enable good-citizen
-   ```
-
-   If you were previously running this as loose hooks wired into
-   `~/.claude/settings.json` (`hooks/hygiene-dispatch.py`, a personal
-   `git-history-guard.py`, or an earlier unpackaged copy of `bash-policy.py` /
-   `session-primer.py`), remove those entries **in the same change** — leaving
-   one wired alongside the plugin just double-parses every command and
-   double-reports every finding.
-
-3. **Verify.** Ask Claude to draft a commit whose message carries a
-   `Co-Authored-By: Claude` trailer; the hook should deny it with the fix. A clean
-   commit should pass with no context attached, since the primers arrived at
-   session start.
-
-### Configuration (optional)
-
-For repos whose contribution guide *requires* `Signed-off-by` (e.g. DCO projects),
-create `~/.claude/hooks/hygiene-config.json`:
-
-```json
-{ "signoff_cwd_substrings": ["/src/linux"] }
-```
-
-Any cwd containing one of these fragments suppresses the trailer/`-s` denial there.
-Absent file = defaults (deny all trailers).
-
-`"primer_token_step": 200000` in the same file sets how much the context has to
-grow before a primer is re-injected.
-
-The AI-attribution check catches attribution the model writes itself. Claude
-Code's own commit trailer and PR line are better switched off at the source,
-with `"attribution": {"commit": "", "pr": ""}` in `settings.json`.
-
-### Tests
+Adding a rule means one `Rule` (`name`, `tier`, `prefixes`, `check`) in the list
+in `hooks/bash.ts`. A rule that matches but finds nothing returns no finding,
+not an `allow`: matching a command must never approve it, or folding in the
+history rules would auto-approve every `git push`.
 
 ```sh
-python3 hooks/test-bash-policy.py
+claude plugin validate .
+claude plugin test .
 ```
 
-159 assertions, no live session and no cost: it feeds the hook `PreToolUse`
-payloads on stdin and asserts on the JSON it prints, with state and primers
-redirected away from `~/.claude` and throwaway git repos as fixtures. Covers
-every decision either predecessor hook made, plus what the merge introduces —
-the precedence fold, the criticality tiers, and per-rule isolation (an advisory
-rule that raises must not mask a critical one).
+The tests run with no process, file system or network: a fake repository
+answers the rules' git calls. `tests/policy.test.ts` covers the rules and
+`tests/mod.test.ts` the hooks as a session raises them.
 
-One case deserves its own note, because it is the failure mode the merge could
-plausibly have introduced: **matching a command must not imply `allow`.** The
-hygiene rules assert `allow` deliberately — that is what keeps a validated
-`git commit` from falling through to a permission prompt — while the history
-rules stay silent when they pass. If `allow` were emitted merely because some
-rule matched, folding the history rules in would have started auto-approving
-every `git push`. `allow` is opt-in per rule, and there is a test for it.
-
-### Post-upgrade verification
-
-`hooks/verify-bash-policy.sh` re-checks the behavior after a CLI upgrade: it
-drives a throwaway headless session (`claude -p`, Haiku,
-`--dangerously-skip-permissions`) through eight negative controls, an empty
-commit, and a commit that adds comments, then greps the transcript and prints
-PASS/FAIL.
+After a Claude Code upgrade, `tests/verify-live.sh` drives one short headless
+Haiku session with only this plugin loaded and checks its transcript: no
+denial on the negative controls, a denial on a bad commit subject, the comment
+reminder on a commit that adds comments, and the primers in the system prompt.
 
 ```sh
-./hooks/verify-bash-policy.sh
+./tests/verify-live.sh
 ```
-
-PASS = the primers at session start, zero injections/denials on the negative
-controls and on the empty commit, and the comment reminder on the commit that
-adds comments, matched by content.
-
-If upstream ever fixes the `if` filter, the gates can return as a
-cheap pre-filter in front of the hook, keeping in-script matching as defense
-in depth.

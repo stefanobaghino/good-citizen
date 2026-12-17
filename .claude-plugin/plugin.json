@@ -7,5 +7,15 @@
     "name": "Stefano Baghino",
     "email": "stefano@baghino.me"
   },
-  "hooks": "./hooks/hooks.json"
+  "hooks": "./hooks/hooks.json",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "signoff_cwd_substrings": {
+      "type": "string",
+      "multiple": true,
+      "default": [],
+      "title": "Sign-off directories",
+      "description": "Path fragments of repositories whose contribution guide requires Signed-off-by; under them the sign-off trailer and -s/--signoff are allowed."
+    }
+  }
 }
