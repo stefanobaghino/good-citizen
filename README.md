@@ -1,7 +1,8 @@
 # good-citizen
 
-Claude Code hooks that make Claude a considerate collaborator: clean commits
-and PRs, safe pushes.
+Opinionated rules that make Claude a considerate collaborator: its commits, PRs
+and issues are checked before they reach GitHub, and shared history stays
+intact.
 
 ## Bash policy hook
 

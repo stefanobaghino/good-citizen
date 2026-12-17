@@ -2,7 +2,7 @@
   "name": "good-citizen",
   "displayName": "Good Citizen",
   "version": "0.2.0",
-  "description": "Claude Code hooks that make Claude a considerate collaborator: clean commits and PRs, safe pushes.",
+  "description": "Opinionated rules that make Claude a considerate collaborator: its commits, PRs and issues are checked before they reach GitHub, and shared history stays intact.",
   "author": {
     "name": "Stefano Baghino",
     "email": "stefano@baghino.me"
